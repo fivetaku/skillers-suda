@@ -327,7 +327,7 @@ Phase D에서 정의한 eval 시나리오를 `evals/evals.json`으로 저장한�
 - **with_skill**: 스킬을 적용하여 eval prompt 실행
 - **without_skill (baseline)**: 스킬 없이 동일 prompt 실행
 
-결과를 `{skill-name}-workspace/iteration-{N}/eval-{ID}/`에 저장하고, 각 디렉토리에 `eval_metadata.json`(eval_id, eval_name, prompt, assertions — 스키마는 `references/schemas.md`)을 만든다.
+결과를 `{skill-name}-workspace/iteration-{N}/eval-{ID}/` 아래 `with_skill/`과 `without_skill/`에 나눠 저장한다. 산출물은 그 안의 `outputs/`에 두고, 채점 결과 `grading.json`은 `outputs/` 옆에 둔다. 같은 케이스를 여러 번 돌리면 `with_skill/run-1/`, `run-2/`로 나눈다. 각 `eval-{ID}/`에 `eval_metadata.json`(eval_id, eval_name, prompt, assertions — 스키마는 `references/schemas.md`)을 만든다.
 
 **Step 3: assertion 작성 (실행 중)**
 
@@ -340,17 +340,17 @@ Phase D에서 정의한 eval 시나리오를 `evals/evals.json`으로 저장한�
 1. **채점** — `references/agents/grader.md` 참조하여 assertion 평가. `grading.json` 저장.
 2. **벤치마크 집계**:
    ```bash
-   python -m scripts.aggregate_benchmark {workspace}/iteration-N --skill-name {name}
+   (cd "${CLAUDE_PLUGIN_ROOT}/skills/skillers-suda" && python3 -m scripts.aggregate_benchmark {workspace 절대경로}/iteration-N --skill-name {name})
    ```
 3. **분석** — `references/agents/analyzer.md` 참조하여 패턴 분석 (비차별 assertion, 고분산 eval 등).
 4. **뷰어 실행**:
    ```bash
-   python assets/eval-viewer/generate_review.py {workspace}/iteration-N \
+   python3 "${CLAUDE_PLUGIN_ROOT}/skills/skillers-suda/assets/eval-viewer/generate_review.py" {workspace}/iteration-N \
      --skill-name "{name}" --benchmark {workspace}/iteration-N/benchmark.json
    ```
    iteration 2+ 에서는 `--previous-workspace` 옵션 추가.
 
-> **Windows 참고**: PowerShell에서는 백슬래시 라인 연결(`\`) 대신 백틱(`` ` ``)을 쓰거나 한 줄로 합친다. `python`이 `python3`을 가리키지 않으면 `py -3`으로 대체 가능.
+> **Windows 참고**: PowerShell에서는 백슬래시 라인 연결(`\`) 대신 백틱(`` ` ``)을 쓰거나 한 줄로 합친다. `python3`이 없으면 `python`이나 `py -3`으로 바꾼다.
 
 **Step 5: 사용자 피드백 수집**
 
@@ -402,12 +402,14 @@ should-trigger 8-10개 + should-not-trigger 8-10개 = 약 20개 eval 쿼리를 �
 **Step 3: 최적화 루프 실행**
 
 ```bash
-python -m scripts.run_loop \
-  --eval-set {eval_set.json 경로} \
-  --skill-path {스킬 경로} \
+(cd "${CLAUDE_PLUGIN_ROOT}/skills/skillers-suda" && python3 -m scripts.run_loop \
+  --eval-set {eval_set.json 절대경로} \
+  --skill-path {스킬 절대경로} \
   --model {현재 세션 모델 ID} \
-  --max-iterations 5 --verbose
+  --max-iterations 5 --verbose)
 ```
+
+이 도구는 시험도 새 문구도 로그인된 `claude`로 한다. API 키나 따로 깔 패키지는 없다. 끝난 까닭(`exit_reason`)이 `improve_failed`면 새 문구를 받지 못한 것이니 그 사실을 알린다.
 
 60% train / 40% test 분할로, 각 description을 3회 반복 테스트하여 트리거율을 측정한다. test score 기준으로 best_description을 선택 (과적합 방지).
 
@@ -422,8 +424,10 @@ python -m scripts.run_loop \
 **목표:** 사용자가 스킬을 파일 하나로 공유·배포하고 싶을 때 .skill 파일로 묶습니다.
 
 ```bash
-python -m scripts.package_skill {스킬 폴더 경로}
+(cd "${CLAUDE_PLUGIN_ROOT}/skills/skillers-suda" && python3 -m scripts.package_skill {스킬 폴더 절대경로} {저장할 폴더 절대경로})
 ```
+
+PyYAML이 없다는 오류가 나면 `python3 -m pip install pyyaml` 뒤에 다시 한다. Homebrew 파이썬처럼 설치를 거절하면(`externally-managed-environment`) `python3 -m venv {임시 폴더}/venv`로 만든 파이썬에 깔고, 위 명령의 `python3`을 그 파이썬으로 바꿔 돌린다.
 
 패키징 후 `.skill` 파일 경로를 사용자에게 안내한다. 플러그인·프로젝트 안에서 바로 쓸 스킬이면 이 단계는 건너뛴다.
 

@@ -1,23 +1,56 @@
 #!/usr/bin/env python3
 """Improve a skill description based on eval results.
 
-Takes eval results (from run_eval.py) and generates an improved description
-using Claude with extended thinking.
+Takes eval results (from run_eval.py) and asks the logged-in Claude Code
+(`claude -p`) for a better description. No API key or extra package needed.
 """
+
+from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
-
-import anthropic
 
 from scripts.utils import parse_skill_md
 
 
+def _ask_claude(prompt: str, model: str, timeout: int = 300) -> str:
+    """Return Claude's text answer. Raises RuntimeError when there is none.
+
+    The prompt holds the whole SKILL.md, so it goes over stdin. No tools and no
+    MCP servers, and a folder of its own so the project's CLAUDE.md stays out.
+    """
+    claude_bin = shutil.which("claude")  # full path: on Windows it may be claude.cmd
+    if not claude_bin:
+        raise RuntimeError("`claude` CLI not found on PATH")
+    cmd = [os.path.abspath(claude_bin), "-p", "--output-format", "text", "--model", model,
+           "--tools", "", "--strict-mcp-config", "--no-session-persistence"]
+    # Same as run_eval.py: allow a nested claude -p inside a Claude Code session.
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+    with tempfile.TemporaryDirectory(prefix="skill-desc-") as folder:
+        try:
+            r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", cwd=folder, env=env, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"claude -p gave no answer in {timeout}s") from None
+    if r.returncode != 0 or not r.stdout.strip():
+        raise RuntimeError(f"claude -p failed (exit {r.returncode}): {(r.stderr or r.stdout).strip()[-300:]}")
+    return r.stdout
+
+
+def _parse(text: str) -> str:
+    """The description inside the <new_description> tags, or the whole answer."""
+    match = re.search(r"<new_description>(.*?)</new_description>", text, re.DOTALL)
+    return (match.group(1) if match else text).strip().strip('"')
+
+
 def improve_description(
-    client: anthropic.Anthropic,
     skill_name: str,
     skill_content: str,
     current_description: str,
@@ -111,34 +144,13 @@ I'd encourage you to be creative and mix up the style in different iterations si
 
 Please respond with only the new description text in <new_description> tags, nothing else."""
 
-    response = client.messages.create(
-        model=model,
-        max_tokens=16000,
-        thinking={
-            "type": "enabled",
-            "budget_tokens": 10000,
-        },
-        messages=[{"role": "user", "content": prompt}],
-    )
-
-    # Extract thinking and text from response
-    thinking_text = ""
-    text = ""
-    for block in response.content:
-        if block.type == "thinking":
-            thinking_text = block.thinking
-        elif block.type == "text":
-            text = block.text
-
-    # Parse out the <new_description> tags
-    match = re.search(r"<new_description>(.*?)</new_description>", text, re.DOTALL)
-    description = match.group(1).strip().strip('"') if match else text.strip().strip('"')
+    text = _ask_claude(prompt, model)
+    description = _parse(text)
 
     # Log the transcript
     transcript: dict = {
         "iteration": iteration,
         "prompt": prompt,
-        "thinking": thinking_text,
         "response": text,
         "parsed_description": description,
         "char_count": len(description),
@@ -147,34 +159,21 @@ Please respond with only the new description text in <new_description> tags, not
 
     # If over 1024 chars, ask the model to shorten it
     if len(description) > 1024:
-        shorten_prompt = f"Your description is {len(description)} characters, which exceeds the hard 1024 character limit. Please rewrite it to be under 1024 characters while preserving the most important trigger words and intent coverage. Respond with only the new description in <new_description> tags."
-        shorten_response = client.messages.create(
-            model=model,
-            max_tokens=16000,
-            thinking={
-                "type": "enabled",
-                "budget_tokens": 10000,
-            },
-            messages=[
-                {"role": "user", "content": prompt},
-                {"role": "assistant", "content": text},
-                {"role": "user", "content": shorten_prompt},
-            ],
-        )
+        shorten_prompt = f"""{prompt}
 
-        shorten_thinking = ""
-        shorten_text = ""
-        for block in shorten_response.content:
-            if block.type == "thinking":
-                shorten_thinking = block.thinking
-            elif block.type == "text":
-                shorten_text = block.text
+---
 
-        match = re.search(r"<new_description>(.*?)</new_description>", shorten_text, re.DOTALL)
-        shortened = match.group(1).strip().strip('"') if match else shorten_text.strip().strip('"')
+An earlier answer to the request above was this description:
+
+<earlier_description>
+{description}
+</earlier_description>
+
+It is {len(description)} characters, which exceeds the hard 1024 character limit. Rewrite it to be under 1024 characters while preserving the most important trigger words and intent coverage. Respond with only the new description in <new_description> tags."""
+        shorten_text = _ask_claude(shorten_prompt, model)
+        shortened = _parse(shorten_text)
 
         transcript["rewrite_prompt"] = shorten_prompt
-        transcript["rewrite_thinking"] = shorten_thinking
         transcript["rewrite_response"] = shorten_text
         transcript["rewrite_description"] = shortened
         transcript["rewrite_char_count"] = len(shortened)
@@ -196,7 +195,7 @@ def main():
     parser.add_argument("--skill-path", required=True, help="Path to skill directory")
     parser.add_argument("--history", default=None, help="Path to history JSON (previous attempts)")
     parser.add_argument("--model", required=True, help="Model for improvement")
-    parser.add_argument("--verbose", action="store_true", help="Print thinking to stderr")
+    parser.add_argument("--verbose", action="store_true", help="Print progress to stderr")
     args = parser.parse_args()
 
     skill_path = Path(args.skill_path)
@@ -216,9 +215,7 @@ def main():
         print(f"Current: {current_description}", file=sys.stderr)
         print(f"Score: {eval_results['summary']['passed']}/{eval_results['summary']['total']}", file=sys.stderr)
 
-    client = anthropic.Anthropic()
     new_description = improve_description(
-        client=client,
         skill_name=name,
         skill_content=content,
         current_description=current_description,
@@ -245,4 +242,7 @@ def main():
 
 
 if __name__ == "__main__":
+    for _s in (sys.stdin, sys.stdout, sys.stderr):  # Windows pipes default to a legacy code page and crash on ✓, — or Korean text
+        if hasattr(_s, "reconfigure"):
+            _s.reconfigure(encoding="utf-8", errors="replace")
     main()

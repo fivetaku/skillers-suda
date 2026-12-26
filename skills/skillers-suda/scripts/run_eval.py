@@ -5,6 +5,8 @@ Tests whether a skill's description causes Claude to trigger (read the skill)
 for a set of queries. Outputs results as JSON.
 """
 
+from __future__ import annotations
+
 import argparse
 import codecs
 import json
@@ -13,6 +15,7 @@ import queue
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -56,25 +59,11 @@ def _stream_reader(stream, out_queue: "queue.Queue") -> None:
         out_queue.put(None)
 
 
-def find_project_root() -> Path:
-    """Find the project root by walking up from cwd looking for .claude/.
-
-    Mimics how Claude Code discovers its project root, so the command file
-    we create ends up where claude -p will look for it.
-    """
-    current = Path.cwd()
-    for parent in [current, *current.parents]:
-        if (parent / ".claude").is_dir():
-            return parent
-    return current
-
-
 def run_single_query(
     query: str,
     skill_name: str,
     skill_description: str,
     timeout: int,
-    project_root: str,
     model: str | None = None,
     verbose: bool = False,
 ) -> bool | None:
@@ -85,15 +74,15 @@ def run_single_query(
     as False would pass every should-not-trigger query.
 
     Creates a command file in .claude/commands/ so it appears in Claude's
-    available_skills list, then runs `claude -p` with the raw query.
+    available_skills list, then runs `claude -p` with the raw query. Every run
+    gets a folder of its own: runs that share one see each other's copy of the
+    skill, and Claude then stops using any of them.
     Uses --include-partial-messages to detect triggering early from
     stream events (content_block_start) rather than waiting for the
     full assistant message, which only arrives after tool execution.
     """
     unique_id = uuid.uuid4().hex[:8]
     clean_name = f"{skill_name}-skill-{unique_id}"
-    project_commands_dir = Path(project_root) / ".claude" / "commands"
-    command_file = project_commands_dir / f"{clean_name}.md"
 
     # Resolve the claude executable up-front. PowerShell aliases/functions are
     # not visible to subprocess.Popen, and on Windows the real target is
@@ -108,8 +97,10 @@ def run_single_query(
         )
         return None
 
+    run_dir = tempfile.mkdtemp(prefix="skill-eval-")
     try:
-        project_commands_dir.mkdir(parents=True, exist_ok=True)
+        commands_dir = Path(run_dir) / ".claude" / "commands"
+        commands_dir.mkdir(parents=True)
         # Use YAML block scalar to avoid breaking on quotes in description
         indented_desc = "\n  ".join(skill_description.split("\n"))
         command_content = (
@@ -120,14 +111,15 @@ def run_single_query(
             f"# {skill_name}\n\n"
             f"This skill handles: {skill_description}\n"
         )
-        command_file.write_text(command_content, encoding="utf-8")
+        (commands_dir / f"{clean_name}.md").write_text(command_content, encoding="utf-8")
 
         cmd = [
-            claude_bin,
+            os.path.abspath(claude_bin),  # started from run_dir, and PATH may hold a relative folder
             "-p", query,
             "--output-format", "stream-json",
             "--verbose",
             "--include-partial-messages",
+            "--no-session-persistence",
         ]
         if model:
             cmd.extend(["--model", model])
@@ -141,7 +133,7 @@ def run_single_query(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            cwd=project_root,
+            cwd=run_dir,
             env=env,
         )
 
@@ -250,8 +242,7 @@ def run_single_query(
             # a zombie thread if the stream is wedged.
             reader.join(timeout=1.0)
     finally:
-        if command_file.exists():
-            command_file.unlink()
+        shutil.rmtree(run_dir, ignore_errors=True)
 
 
 def run_eval(
@@ -260,7 +251,6 @@ def run_eval(
     description: str,
     num_workers: int,
     timeout: int,
-    project_root: Path,
     runs_per_query: int = 1,
     trigger_threshold: float = 0.5,
     model: str | None = None,
@@ -279,7 +269,6 @@ def run_eval(
                     skill_name,
                     description,
                     timeout,
-                    str(project_root),
                     model,
                     verbose,
                 )
@@ -376,7 +365,6 @@ def main():
 
     name, original_description, content = parse_skill_md(skill_path)
     description = args.description or original_description
-    project_root = find_project_root()
 
     if args.verbose:
         print(f"Evaluating: {description}", file=sys.stderr)
@@ -387,7 +375,6 @@ def main():
         description=description,
         num_workers=args.num_workers,
         timeout=args.timeout,
-        project_root=project_root,
         runs_per_query=args.runs_per_query,
         trigger_threshold=args.trigger_threshold,
         model=args.model,
