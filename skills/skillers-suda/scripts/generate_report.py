@@ -22,12 +22,13 @@ def generate_html(data: dict, auto_refresh: bool = False, skill_name: str = "") 
     # Get all unique queries from train and test sets, with should_trigger info
     train_queries: list[dict] = []
     test_queries: list[dict] = []
-    if history:
-        for r in history[0].get("train_results", history[0].get("results", [])):
-            train_queries.append({"query": r["query"], "should_trigger": r.get("should_trigger", True)})
-        if history[0].get("test_results"):
-            for r in history[0].get("test_results", []):
-                test_queries.append({"query": r["query"], "should_trigger": r.get("should_trigger", True)})
+    # A query that did not run in one round is missing from that round only, so look through all of them.
+    for h in history:
+        for queries, results in ((train_queries, h.get("train_results", h.get("results", []))),
+                                 (test_queries, h.get("test_results") or [])):
+            for r in results:
+                if all(q["query"] != r["query"] for q in queries):
+                    queries.append({"query": r["query"], "should_trigger": r.get("should_trigger", True)})
 
     refresh_tag = '    <meta http-equiv="refresh" content="5">\n' if auto_refresh else ""
 
@@ -159,7 +160,7 @@ def generate_html(data: dict, auto_refresh: bool = False, skill_name: str = "") 
     <div class="summary">
         <p><strong>Original:</strong> {html.escape(data.get('original_description', 'N/A'))}</p>
         <p class="best"><strong>Best:</strong> {html.escape(data.get('best_description', 'N/A'))}</p>
-        <p><strong>Best Score:</strong> {data.get('best_score', 'N/A')} {'(test)' if best_test_score else '(train)'}</p>
+        <p><strong>Best Score:</strong> {data.get('best_score', 'N/A')} {'(test)' if best_test_score else '(train)'}{f" — {data['best_not_run']} queries did not run" if data.get('best_not_run') else ''}</p>
         <p><strong>Iterations:</strong> {data.get('iterations_run', 0)} | <strong>Train:</strong> {data.get('train_size', '?')} | <strong>Test:</strong> {data.get('test_size', '?')}</p>
     </div>
 """)
@@ -269,8 +270,8 @@ def generate_html(data: dict, auto_refresh: bool = False, skill_name: str = "") 
             triggers = r.get("triggers", 0)
             runs = r.get("runs", 0)
 
-            icon = "✓" if did_pass else "✗"
-            css_class = "pass" if did_pass else "fail"
+            icon = "✓" if did_pass else "✗" if runs else "–"
+            css_class = "pass" if did_pass else "fail" if runs else "not-run"
 
             html_parts.append(f'                <td class="result {css_class}">{icon}<span class="rate">{triggers}/{runs}</span></td>\n')
 
@@ -281,8 +282,8 @@ def generate_html(data: dict, auto_refresh: bool = False, skill_name: str = "") 
             triggers = r.get("triggers", 0)
             runs = r.get("runs", 0)
 
-            icon = "✓" if did_pass else "✗"
-            css_class = "pass" if did_pass else "fail"
+            icon = "✓" if did_pass else "✗" if runs else "–"
+            css_class = "pass" if did_pass else "fail" if runs else "not-run"
 
             html_parts.append(f'                <td class="result test-result {css_class}">{icon}<span class="rate">{triggers}/{runs}</span></td>\n')
 

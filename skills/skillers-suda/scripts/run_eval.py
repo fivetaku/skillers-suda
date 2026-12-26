@@ -77,8 +77,12 @@ def run_single_query(
     project_root: str,
     model: str | None = None,
     verbose: bool = False,
-) -> bool:
+) -> bool | None:
     """Run a single query and return whether the skill was triggered.
+
+    Returns None when the run itself did not happen (no CLI, login or limit
+    error, crash, timeout). That is not "the skill stayed quiet": counting it
+    as False would pass every should-not-trigger query.
 
     Creates a command file in .claude/commands/ so it appears in Claude's
     available_skills list, then runs `claude -p` with the raw query.
@@ -102,7 +106,7 @@ def run_single_query(
             "On Windows ensure claude.cmd or claude.exe is installed and on PATH.",
             file=sys.stderr,
         )
-        return False
+        return None
 
     try:
         project_commands_dir.mkdir(parents=True, exist_ok=True)
@@ -159,16 +163,16 @@ def run_single_query(
             while True:
                 elapsed = time.time() - start_time
                 if elapsed >= timeout:
-                    return triggered
+                    return triggered or None
 
                 try:
                     item = line_queue.get(timeout=min(1.0, max(0.05, timeout - elapsed)))
                 except queue.Empty:
                     continue
 
-                # EOF sentinel from reader thread
+                # EOF sentinel from reader thread: ended without an answer
                 if item is None:
-                    return triggered
+                    return triggered or None
 
                 # Reader-side exception — surface it when verbose so silent
                 # "no trigger" results can be debugged. Council review flagged
@@ -180,7 +184,7 @@ def run_single_query(
                             f"{query[:60]!r}: {type(item).__name__}: {item}",
                             file=sys.stderr,
                         )
-                    return triggered
+                    return triggered or None
 
                 line = item.strip()
                 if not line:
@@ -234,6 +238,8 @@ def run_single_query(
                         return triggered
 
                 elif event.get("type") == "result":
+                    if event.get("is_error"):
+                        return triggered or None
                     return triggered
         finally:
             # Clean up process on any exit path (return, exception, timeout)
@@ -279,7 +285,7 @@ def run_eval(
                 )
                 future_to_info[future] = (item, run_idx)
 
-        query_triggers: dict[str, list[bool]] = {}
+        query_triggers: dict[str, list[bool | None]] = {}
         query_items: dict[str, dict] = {}
         for future in as_completed(future_to_info):
             item, _ = future_to_info[future]
@@ -291,10 +297,23 @@ def run_eval(
                 query_triggers[query].append(future.result())
             except Exception as e:
                 print(f"Warning: query failed: {e}", file=sys.stderr)
-                query_triggers[query].append(False)
+                query_triggers[query].append(None)
 
-    for query, triggers in query_triggers.items():
+    errors = sum(1 for runs in query_triggers.values() for t in runs if t is None)
+    if errors:
+        print(
+            f"Warning: {errors} run(s) did not finish (login, usage limit, crash or timeout). "
+            "They are left out of the score.",
+            file=sys.stderr,
+        )
+    if query_triggers and not any(t is not None for runs in query_triggers.values() for t in runs):
+        raise RuntimeError("No query could be run, so there is no score. Check `claude` login and usage limits.")
+
+    for query, runs in query_triggers.items():
         item = query_items[query]
+        triggers = [t for t in runs if t is not None]
+        if not triggers:
+            continue
         trigger_rate = sum(triggers) / len(triggers)
         should_trigger = item["should_trigger"]
         if should_trigger:
@@ -321,6 +340,7 @@ def run_eval(
             "total": total,
             "passed": passed,
             "failed": total - passed,
+            "errors": errors,
         },
     }
 

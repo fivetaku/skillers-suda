@@ -89,18 +89,26 @@ def run_loop(
         # Evaluate train + test together in one batch for parallelism
         all_queries = train_set + test_set
         t0 = time.time()
-        all_results = run_eval(
-            eval_set=all_queries,
-            skill_name=name,
-            description=current_description,
-            num_workers=num_workers,
-            timeout=timeout,
-            project_root=project_root,
-            runs_per_query=runs_per_query,
-            trigger_threshold=trigger_threshold,
-            model=model,
-            verbose=verbose,
-        )
+        try:
+            all_results = run_eval(
+                eval_set=all_queries,
+                skill_name=name,
+                description=current_description,
+                num_workers=num_workers,
+                timeout=timeout,
+                project_root=project_root,
+                runs_per_query=runs_per_query,
+                trigger_threshold=trigger_threshold,
+                model=model,
+                verbose=verbose,
+            )
+        except RuntimeError as e:
+            # Nothing ran this round (login, usage limit). Keep the rounds already scored.
+            if not history:
+                raise
+            exit_reason = f"eval_failed (iteration {iteration}): {e}"
+            print(f"\nStopped: {exit_reason}", file=sys.stderr)
+            break
         eval_elapsed = time.time() - t0
 
         # Split results back into train/test by matching queries
@@ -112,15 +120,19 @@ def run_loop(
         train_total = len(train_result_list)
         train_summary = {"passed": train_passed, "failed": train_total - train_passed, "total": train_total}
         train_results = {"results": train_result_list, "summary": train_summary}
+        # run_eval leaves out queries that never ran. They did not fail, but they did not pass either.
+        train_not_run = len(train_queries_set) - train_total
 
         if test_set:
             test_passed = sum(1 for r in test_result_list if r["pass"])
             test_total = len(test_result_list)
             test_summary = {"passed": test_passed, "failed": test_total - test_passed, "total": test_total}
             test_results = {"results": test_result_list, "summary": test_summary}
+            test_not_run = len({q["query"] for q in test_set} - train_queries_set) - test_total
         else:
             test_results = None
             test_summary = None
+            test_not_run = None
 
         history.append({
             "iteration": iteration,
@@ -128,10 +140,12 @@ def run_loop(
             "train_passed": train_summary["passed"],
             "train_failed": train_summary["failed"],
             "train_total": train_summary["total"],
+            "train_not_run": train_not_run,
             "train_results": train_results["results"],
             "test_passed": test_summary["passed"] if test_summary else None,
             "test_failed": test_summary["failed"] if test_summary else None,
             "test_total": test_summary["total"] if test_summary else None,
+            "test_not_run": test_not_run,
             "test_results": test_results["results"] if test_results else None,
             # For backward compat with report generator
             "passed": train_summary["passed"],
@@ -177,6 +191,12 @@ def run_loop(
             print_eval_stats("Train", train_results["results"], eval_elapsed)
             if test_summary:
                 print_eval_stats("Test ", test_results["results"], 0)
+
+        if train_summary["failed"] == 0 and train_not_run:
+            # No failure to learn from, but not "all passed" either.
+            exit_reason = f"incomplete (iteration {iteration}): {train_not_run} of {len(train_queries_set)} train queries did not run"
+            print(f"\nStopped: {exit_reason}", file=sys.stderr)
+            break
 
         if train_summary["failed"] == 0:
             exit_reason = f"all_passed (iteration {iteration})"
@@ -237,6 +257,7 @@ def run_loop(
         "best_score": best_score,
         "best_train_score": f"{best['train_passed']}/{best['train_total']}",
         "best_test_score": f"{best['test_passed']}/{best['test_total']}" if test_set else None,
+        "best_not_run": best["train_not_run"] + (best["test_not_run"] or 0),
         "final_description": current_description,
         "iterations_run": len(history),
         "holdout": holdout,
